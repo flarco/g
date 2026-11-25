@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -67,6 +68,7 @@ type Proc struct {
 	Stderr, Stdout, Combined     bytes.Buffer
 	StdinOverride                io.Reader
 	StderrReader, StdoutReader   io.ReadCloser
+	stderrWriter, stdoutWriter   *io.PipeWriter
 	stderrScanner, stdoutScanner *bufio.Scanner
 	StdinWriter                  io.Writer
 	MaxBufferSize                int
@@ -337,14 +339,15 @@ func (p *Proc) Start(args ...string) (err error) {
 	p.Stderr.Reset()
 	p.Combined.Reset()
 
-	p.StdoutReader, err = p.Cmd.StdoutPipe()
-	if err != nil {
-		return g.Error(err)
-	}
-	p.StderrReader, err = p.Cmd.StderrPipe()
-	if err != nil {
-		return g.Error(err)
-	}
+	// Not StdoutPipe: Cmd.Wait closes it at exit, and drops the output that
+	// the scanners did not read yet. With writers, Cmd.Wait copies all output.
+	// WaitDelay stops the wait when a background child keeps the pipes open.
+	var stdoutR, stderrR *io.PipeReader
+	stdoutR, p.stdoutWriter = io.Pipe()
+	stderrR, p.stderrWriter = io.Pipe()
+	p.StdoutReader, p.StderrReader = stdoutR, stderrR
+	p.Cmd.Stdout, p.Cmd.Stderr = p.stdoutWriter, p.stderrWriter
+	p.Cmd.WaitDelay = 2 * time.Second
 
 	if p.MaxBufferSize == 0 {
 		// Increase max token size to handle very long lines (e.g., error messages, CSV rows with large VARCHAR fields)
@@ -470,6 +473,7 @@ func (p *Proc) scanAndWait() {
 			}
 			p.printMux.Unlock()
 		}
+		io.Copy(io.Discard, p.StderrReader) // a stopped scanner must not block Cmd.Wait
 		scannerExitChan <- true
 	}()
 
@@ -499,10 +503,16 @@ func (p *Proc) scanAndWait() {
 			p.ScanErr = g.Error(scanErr, "stdout scanner stopped")
 			p.printMux.Unlock()
 		}
+		io.Copy(io.Discard, p.StdoutReader) // a stopped scanner must not block Cmd.Wait
 		scannerExitChan <- true
 	}()
 
 	err := p.Cmd.Wait()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the process exited ok; a background child kept the pipes open
+	}
+	p.stdoutWriter.Close()
+	p.stderrWriter.Close()
 
 	if p.Cmd != nil && p.Cmd.ProcessState != nil {
 		code := p.Cmd.ProcessState.ExitCode()

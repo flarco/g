@@ -359,3 +359,50 @@ func TestNewScriptManualCleanup(t *testing.T) {
 	err = p.Run()
 	assert.Error(t, err) // Expected to fail since we cleaned up the script file
 }
+
+// Run must return all output, also when the scanner goroutines run late.
+func TestProcOutputUnderLoad(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	stop := make(chan struct{})
+	defer close(stop)
+	for i := 0; i < 8; i++ {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 50; i++ {
+		p, err := NewScript("echo one; echo two >&2; echo SUCCESS")
+		assert.NoError(t, err)
+		p.Capture = true
+		var lines []string
+		p.SetScanner(func(stderr bool, text string) { lines = append(lines, text) })
+		assert.NoError(t, p.Run())
+		assert.Equal(t, "one\nSUCCESS\n", p.Stdout.String())
+		assert.Equal(t, "two\n", p.Stderr.String())
+		assert.Len(t, lines, 3)
+	}
+}
+
+// A background child that keeps the pipes open must not block Run.
+func TestProcBackgroundChildKeepsPipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	p, err := NewScript("sleep 30 & echo started")
+	assert.NoError(t, err)
+	p.Capture = true
+	start := time.Now()
+	assert.NoError(t, p.Run())
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, "started\n", p.Stdout.String())
+}
