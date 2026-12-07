@@ -805,3 +805,19 @@ func TestReplaceAndRmCompatibility(t *testing.T) {
 	assert.Equal(t, resultRSpaced, resultRmSpaced)
 	assert.Equal(t, "Hello John, you are 30 years old", resultRSpaced)
 }
+
+func TestContextCaptureErrBeforeCancel(t *testing.T) {
+	for i := 0; i < 20000; i++ {
+		c := NewContext(context.Background())
+		seen := make(chan error)
+		go func() {
+			<-c.Ctx.Done()
+			seen <- c.Err()
+		}()
+		c.CaptureErr(fmt.Errorf("boom"))
+		err := <-seen
+		if !assert.ErrorContains(t, err, "boom", "a watcher of Done must see the captured error") {
+			return
+		}
+	}
+}

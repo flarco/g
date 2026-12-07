@@ -188,9 +188,13 @@ func (c *Context) CaptureErr(E error, args ...interface{}) bool {
 			LogError(E)
 		}
 		E = NewError(3, E, args...)
-		c.Cancel() // cancel context
 	}
-	return c.ErrGroup.Capture(E)
+	captured := c.ErrGroup.Capture(E)
+	if captured {
+		// cancel after the capture, so that a watcher of Done sees the error
+		c.Cancel()
+	}
+	return captured
 }
 
 // Err return error if any
