@@ -3,6 +3,7 @@ package net
 import (
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flarco/g"
@@ -17,7 +18,11 @@ type SMTP struct {
 	User       string
 	Password   string
 	From       string
-	EmailQueue []*gomail.Message
+	EmailQueue []*gomail.Message // use QueueEmail and SendQueue, not this field
+
+	mu      sync.Mutex    // guards EmailQueue
+	timeout time.Duration // zero means 30s
+	send    func(msgs ...*gomail.Message) error
 }
 
 // Email is a single email message
@@ -70,8 +75,8 @@ func (s *SMTP) setRecipient(m *gomail.Message, field string, list []string) {
 	}
 }
 
-// QueueEmail queues a new email message
-func (s *SMTP) QueueEmail(emails ...Email) (err error) {
+// newMessages builds one message for each email
+func (s *SMTP) newMessages(emails []Email) (msgs []*gomail.Message) {
 	for _, e := range emails {
 		m := gomail.NewMessage()
 		m.SetHeader("From", s.From)
@@ -87,40 +92,67 @@ func (s *SMTP) QueueEmail(emails ...Email) (err error) {
 		for _, f := range e.Files {
 			m.Attach(f)
 		}
-		s.EmailQueue = append(s.EmailQueue, m)
+		msgs = append(msgs, m)
 	}
+	return msgs
+}
+
+// QueueEmail queues a new email message
+func (s *SMTP) QueueEmail(emails ...Email) (err error) {
+	msgs := s.newMessages(emails)
+	s.mu.Lock()
+	s.EmailQueue = append(s.EmailQueue, msgs...)
+	s.mu.Unlock()
 	return
 }
 
-// Send sends all email messages
+// Send sends the given emails. It does not use the queue.
 func (s *SMTP) Send(emails ...Email) (err error) {
-	s.QueueEmail(emails...)
-	return s.SendQueue()
+	return s.dispatch(s.newMessages(emails))
 }
 
 // SendQueue sends all email messages in queue
 func (s *SMTP) SendQueue() (err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err = s.dispatch(append([]*gomail.Message(nil), s.EmailQueue...)); err != nil {
+		return
+	}
+	s.EmailQueue = nil
+	return
+}
+
+// dispatch sends the messages with a timeout
+func (s *SMTP) dispatch(msgs []*gomail.Message) (err error) {
 	if os.Getenv("TESTING") == "TRUE" {
 		return nil
 	}
-	d := gomail.NewDialer(s.Host, s.Port, s.User, s.Password)
-	// d.TLSConfig = &tls.Config{InsecureSkipVerify: true}
-	d.SSL = s.SSL
+
+	send := s.send
+	if send == nil {
+		d := gomail.NewDialer(s.Host, s.Port, s.User, s.Password)
+		d.SSL = s.SSL
+		send = d.DialAndSend
+	}
+	timeout := s.timeout
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
 
 	// Bound the entire SMTP exchange so a hung relay cannot block the caller forever.
 	// gomail's TCP dial has its own 10s timeout, but STARTTLS / DATA can still stall.
 	done := make(chan error, 1)
-	go func() { done <- d.DialAndSend(s.EmailQueue...) }()
+	go func(msgs []*gomail.Message) { done <- send(msgs...) }(msgs)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case err = <-done:
-	case <-time.After(30 * time.Second):
-		err = g.Error("smtp send timed out after 30s")
+	case <-timer.C:
+		err = g.Error("smtp send timed out after %s", timeout)
 	}
 	if err != nil {
 		err = g.Error(err, "could not send email")
-		return
 	}
-	// clear the queue
-	s.EmailQueue = []*gomail.Message{}
 	return
 }
